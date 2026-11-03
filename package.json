@@ -1,0 +1,48 @@
+{
+  "name": "reachinbox-scheduler",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "infra:up": "docker compose up -d",
+    "infra:down": "docker compose down",
+    "infra:logs": "docker compose logs -f",
+    "infra:ps": "docker compose ps",
+    "build:shared": "npm run build -w @reachinbox/shared",
+    "dev": "npm run build:shared && concurrently -k -n shared,api,worker,web -c gray,blue,magenta,green \"npm run dev -w @reachinbox/shared\" \"npm run dev:api -w @reachinbox/api\" \"npm run dev:worker -w @reachinbox/api\" \"npm run dev -w @reachinbox/web\"",
+    "dev:api": "npm run build:shared && npm run dev:api -w @reachinbox/api",
+    "dev:worker": "npm run build:shared && npm run dev:worker -w @reachinbox/api",
+    "dev:web": "npm run build:shared && npm run dev -w @reachinbox/web",
+    "build": "npm run build:shared && npm run build -w @reachinbox/api && npm run build -w @reachinbox/web",
+    "start:api": "npm run start:api -w @reachinbox/api",
+    "start:worker": "npm run start:worker -w @reachinbox/api",
+    "typecheck": "npm run build:shared && npm run typecheck --workspaces --if-present",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "db:generate": "npm run db:generate -w @reachinbox/api",
+    "db:migrate": "npm run db:migrate -w @reachinbox/api",
+    "db:studio": "npm run db:studio -w @reachinbox/api",
+    "test": "npm run build:shared && npm run test -w @reachinbox/api",
+    "ethereal:create": "npm run ethereal:create -w @reachinbox/api"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "concurrently": "^9.2.1",
+    "eslint": "^10.14.0",
+    "eslint-config-prettier": "^10.1.8",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "eslint-plugin-react-refresh": "^0.4.24",
+    "globals": "^16.5.0",
+    "prettier": "^3.9.10",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.72.1"
+  }
+}

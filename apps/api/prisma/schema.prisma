@@ -1,0 +1,208 @@
+// ReachInbox Scheduler — database schema.
+// Connection URL comes from prisma.config.ts (DATABASE_URL).
+//
+// Conventions
+// - UUID primary keys (native Postgres `uuid`): safe to expose in URLs, and an email's id is
+//   also its BullMQ jobId (Phase 3).
+// - Every table carries createdAt; mutable tables also carry updatedAt.
+// - Secrets (SMTP password, Slack token) are stored AES-256-GCM encrypted (`*Enc` columns).
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─────────────────────────────────────────────────────────────
+// Enums
+// ─────────────────────────────────────────────────────────────
+
+/// Lifecycle of a single email.
+/// A rate-limited email goes back to SCHEDULED with a later scheduledAt (it is never dropped);
+/// rescheduleCount records how often that happened.
+enum EmailStatus {
+  SCHEDULED
+  PROCESSING
+  SENT
+  FAILED
+}
+
+/// Aggregate lifecycle of a campaign (derived from its emails by the worker).
+enum CampaignStatus {
+  SCHEDULED
+  RUNNING
+  COMPLETED
+  CANCELLED
+}
+
+// ─────────────────────────────────────────────────────────────
+// Models
+// ─────────────────────────────────────────────────────────────
+
+/// A person who signed in with Google.
+model User {
+  id          String    @id @default(uuid()) @db.Uuid
+  /// Google's stable subject identifier (`sub`). This — not email — is the identity key,
+  /// because a Google account's email address can change.
+  googleId    String    @unique
+  email       String
+  name        String
+  avatarUrl   String?
+  lastLoginAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  senders          SenderAccount[]
+  campaigns        EmailCampaign[]
+  scheduledEmails  ScheduledEmail[]
+  slackIntegration SlackIntegration?
+
+  @@index([email])
+}
+
+/// A mailbox emails are sent from. Each sender is its own Ethereal SMTP account and
+/// has its own rate limits, enforced per sender in Redis (Phase 4).
+model SenderAccount {
+  id          String   @id @default(uuid()) @db.Uuid
+  userId      String   @db.Uuid
+  email       String
+  displayName String
+  /// Max emails this sender may send per clock hour.
+  hourlyLimit Int
+  /// Minimum gap between two consecutive sends from this sender, in milliseconds.
+  minDelayMs  Int
+  isActive    Boolean  @default(true)
+  // SMTP credentials (Ethereal). The password is encrypted at rest.
+  smtpHost    String
+  smtpPort    Int
+  smtpUser    String
+  smtpPassEnc String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  campaigns       EmailCampaign[]
+  scheduledEmails ScheduledEmail[]
+
+  /// A user can't register the same mailbox twice.
+  @@unique([userId, email])
+  @@index([userId, isActive])
+}
+
+/// One "compose & schedule" action: a message sent to many recipients.
+model EmailCampaign {
+  id              String         @id @default(uuid()) @db.Uuid
+  userId          String         @db.Uuid
+  senderAccountId String         @db.Uuid
+  subject         String
+  body            String
+  status          CampaignStatus @default(SCHEDULED)
+  /// When the first email goes out.
+  startAt         DateTime
+  /// Planned spacing between consecutive emails of this campaign, in milliseconds.
+  delayBetweenMs  Int
+  /// Max emails per hour requested for this campaign. The effective runtime limit is
+  /// min(this, sender.hourlyLimit), enforced per sender in Redis (Phase 4).
+  hourlyLimit     Int
+  totalRecipients Int
+  /// Client-generated key (Idempotency-Key header). A double-submitted form creates one
+  /// campaign, not two. NULLs don't collide in a Postgres unique index.
+  idempotencyKey  String?
+  /// sha256 of the normalized request. A replayed Idempotency-Key with a different
+  /// payload is rejected (409) instead of silently returning the old campaign.
+  requestHash     String?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// Restrict: a sender with campaign history can't be deleted (deactivate it instead).
+  senderAccount   SenderAccount    @relation(fields: [senderAccountId], references: [id], onDelete: Restrict)
+  scheduledEmails ScheduledEmail[]
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([senderAccountId])
+}
+
+/// One email to one recipient. Source of truth for the scheduler: a BullMQ job exists
+/// only because a row exists here, and the worker re-checks this row before sending.
+model ScheduledEmail {
+  id                String      @id @default(uuid()) @db.Uuid
+  campaignId        String      @db.Uuid
+  /// Denormalized owner. Every dashboard query is "my emails by status", and ownership
+  /// checks stay a single-table lookup.
+  userId            String      @db.Uuid
+  senderAccountId   String      @db.Uuid
+  recipient         String
+  subject           String
+  body              String
+  /// Current target send time. Moves forward when the email is rate-limited.
+  scheduledAt       DateTime
+  sentAt            DateTime?
+  status            EmailStatus @default(SCHEDULED)
+  /// Deterministic: sha256(campaignId + ":" + lowercased recipient).
+  /// Makes inserts idempotent (a retried create can't duplicate a row) and guarantees
+  /// one email per recipient per campaign.
+  idempotencyKey    String      @unique
+  /// SMTP attempts that failed.
+  retryCount        Int         @default(0)
+  /// Times the email was pushed back by a rate limit.
+  rescheduleCount   Int         @default(0)
+  errorMessage      String?
+  /// Set when the worker claims the row (SCHEDULED → PROCESSING). A row stuck in PROCESSING
+  /// past the lease is treated as "outcome unknown" instead of being re-sent.
+  lockedAt          DateTime?
+  /// Written immediately BEFORE the message is handed to SMTP. After a crash, a PROCESSING
+  /// row without it was never transmitted (safe to retry); with it, the outcome is unknown.
+  sendAttemptAt     DateTime?
+  providerMessageId String?
+  /// Ethereal web preview link for the sent message.
+  previewUrl        String?
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  campaign      EmailCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  user          User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  senderAccount SenderAccount @relation(fields: [senderAccountId], references: [id], onDelete: Restrict)
+
+  /// Dashboard tabs: WHERE userId = ? AND status = ? ORDER BY scheduledAt
+  @@index([userId, status, scheduledAt])
+  /// Campaign progress counts.
+  @@index([campaignId, status])
+  /// Per-sender views and stats.
+  @@index([senderAccountId, status])
+  /// Worker startup reconciliation (re-enqueue SCHEDULED rows) and stale-lease sweep.
+  @@index([status, scheduledAt])
+}
+
+/// A user's connected Slack workspace, used for rate-limit alerts (Phase 5).
+model SlackIntegration {
+  id                 String    @id @default(uuid()) @db.Uuid
+  /// One Slack connection per user. Reconnecting replaces it.
+  userId             String    @unique @db.Uuid
+  workspaceId        String
+  workspaceName      String?
+  /// Bot token from OAuth, AES-256-GCM encrypted.
+  accessTokenEnc     String
+  botUserId          String?
+  channelId          String?
+  channelName        String?
+  /// Incoming-webhook URL for the chosen channel (encrypted). Fallback when the bot can't post.
+  webhookUrlEnc      String?
+  scopes             String?
+  isConnected        Boolean   @default(true)
+  /// Why isConnected became false (e.g. token_revoked), shown on the dashboard.
+  disconnectedReason String?
+  lastNotifiedAt     DateTime?
+  lastError          String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId])
+}
